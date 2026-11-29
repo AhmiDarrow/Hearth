@@ -13,16 +13,16 @@ path = "src/main.rs"
 
 [dependencies]
 hearth-core = { path = "../hearth-core" }
-remedy-ui = { path = "../../../../Projects/RemedyUI/crates/remedy-ui", features = ["data", "image", "desktop", "i18n", "update"] }
+remedy-ui = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["data", "image", "desktop", "i18n", "update"] }
 # Every Remedy typeface, for Settings → General → Font (the engine bundles Remedy Sans UI alone).
-remedy-ui-fonts = { path = "../../../../Projects/RemedyUI/crates/remedy-ui-fonts", features = ["remedy-sans", "ahmi-print", "ahmi-pixel"] }
+remedy-ui-fonts = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["remedy-sans", "ahmi-print", "ahmi-pixel"] }
 serde_json = { version = "=1.0.154", features = ["preserve_order"] }
 
 [build-dependencies]
-remedy-ui-build = { path = "../../../../Projects/RemedyUI/crates/remedy-ui-build" }
+remedy-ui-build = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1" }
 
 [dev-dependencies]
-remedy-ui = { path = "../../../../Projects/RemedyUI/crates/remedy-ui", features = ["data", "image", "desktop", "i18n", "update", "devtools", "headless"] }
+remedy-ui = { git = "https://github.com/AhmiDarrow/RemedyUI", tag = "v1.3.1", features = ["data", "image", "desktop", "i18n", "update", "devtools", "headless"] }
 tempfile = "=3.27.0"
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 

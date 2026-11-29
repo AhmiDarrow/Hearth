@@ -190,7 +190,7 @@ No. Discovery, file transfers, and chat stay on your network. The only outbound 
 
 ## Building from source
 
-Hearth 1.0 and later is the Rust workspace in `rust/`: `hearth-core` (home groups, discovery, the peer protocol, shares, transfers, chat) and `hearth` (the interface, on RemedyUI). RemedyUI is not public yet, so building needs a checkout of it: `rust/hearth/Cargo.toml` looks for it in a `Projects/RemedyUI` folder beside the folder that holds this repository.
+Hearth 1.0 and later is the Rust workspace in `rust/`: `hearth-core` (home groups, discovery, the peer protocol, shares, transfers, chat) and `hearth` (the interface, on RemedyUI). Cargo fetches the pinned RemedyUI release from GitHub.
 
 ```bash
 git clone https://github.com/AhmiDarrow/Hearth.git
