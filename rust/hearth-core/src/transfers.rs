@@ -401,12 +401,12 @@ impl Hearth {
         tokio::fs::create_dir_all(dest_dir)
             .await
             .map_err(|e| e.to_string())?;
-        let tmp = dest_dir.join(format!(".{name}.{}.part", crate::crypto::random_hex(4)));
+        let (staged, tmp) = tempfile::NamedTempFile::new_in(dest_dir)
+            .map_err(|e| e.to_string())?
+            .into_parts();
         let mut from = tokio::fs::File::open(&src).await.map_err(|_| "This PC could not read or write that file. It may be locked or in a folder Hearth cannot use.".to_owned())?;
         let total = from.metadata().await.map(|m| m.len()).unwrap_or(0);
-        let mut to = tokio::fs::File::create(&tmp)
-            .await
-            .map_err(|e| e.to_string())?;
+        let mut to = tokio::fs::File::from_std(staged);
         let mut buf = vec![0u8; crate::server::CHUNK];
         let mut got = 0u64;
         let r: Result<(), String> = async {
@@ -429,15 +429,11 @@ impl Hearth {
         }
         .await;
         drop(to);
-        if let Err(e) = r {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
+        r?;
+        if cancel.is_cancelled() {
+            return Err("Canceled".into());
         }
-        let dest = crate::paths::unique_name(dest_dir, &name);
-        tokio::fs::rename(&tmp, &dest)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(dest)
+        crate::paths::publish_download(tmp, dest_dir, &name).map_err(|e| e.to_string())
     }
 
     /// Sends local files into a folder of a share (another PC's, or this PC's own).
@@ -454,7 +450,7 @@ impl Hearth {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let (id, _cancel) = self.inner.transfers.add("upload", &name);
+            let (id, cancel) = self.inner.transfers.add("upload", &name);
             ids.push(id.clone());
             let (me, dev, share, dir, file) = (
                 self.clone(),
@@ -487,15 +483,21 @@ impl Hearth {
                         }
                     };
                     let result = if dev == me.device_id() {
-                        me.upload_local(&share, &dir, &file).await
+                        me.upload_local(&share, &dir, &file, &cancel, progress)
+                            .await
                     } else {
-                        crate::client::upload(&me, &dev, &share, &dir, &file, progress).await
+                        crate::client::upload(&me, &dev, &share, &dir, &file, &cancel, progress)
+                            .await
                     };
                     me.inner.transfers.update(&id, |j| match result {
                         Ok(_) => {
                             j.status = Status::Done;
                             j.bytes = j.total.max(j.bytes);
                             j.message = "Sent".into();
+                        }
+                        Err(e) if e == "Canceled" => {
+                            j.status = Status::Canceled;
+                            j.message = e;
                         }
                         Err(e) => {
                             j.status = Status::Error;
@@ -512,7 +514,15 @@ impl Hearth {
         ids
     }
 
-    async fn upload_local(&self, share: &str, dir: &str, file: &Path) -> Result<String, String> {
+    async fn upload_local(
+        &self,
+        share: &str,
+        dir: &str,
+        file: &Path,
+        cancel: &CancellationToken,
+        progress: impl Fn(u64, u64),
+    ) -> Result<String, String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (s, target) = crate::server::locate(self, share, dir)
             .map_err(|_| "That folder is no longer available.".to_owned())?;
         if !s.writable {
@@ -535,7 +545,47 @@ impl Hearth {
         if !target.is_dir() {
             return Err("That folder is not on this PC".into());
         }
-        tokio::fs::copy(file, target.join(&name))
+        let mut source = tokio::fs::File::open(file)
+            .await
+            .map_err(|e| e.to_string())?;
+        let metadata = source.metadata().await.map_err(|e| e.to_string())?;
+        let (stage, path) = tempfile::NamedTempFile::new_in(&target)
+            .map_err(|e| e.to_string())?
+            .into_parts();
+        // Preserve the permissions copied by fs::copy.
+        let mut dest = tokio::fs::File::from_std(stage);
+        let mut buf = vec![0; crate::server::CHUNK];
+        let mut sent = 0;
+        let copy = async {
+            let result: std::io::Result<()> = async {
+                loop {
+                    let n = source.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    dest.write_all(buf.get(..n).unwrap_or_default()).await?;
+                    sent += n as u64;
+                    progress(sent, metadata.len());
+                }
+                dest.flush().await?;
+                #[cfg(not(windows))]
+                tokio::fs::set_permissions(&path, metadata.permissions()).await?;
+                Ok(())
+            }
+            .await;
+            result.map_err(|e| e.to_string())
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err("Canceled".into()),
+            result = copy => result?,
+        }
+        drop(dest);
+        let target = target.join(&name);
+        path.persist(&target).map_err(|e| e.error.to_string())?;
+        // Persist clears the temporary file attributes on Windows.
+        #[cfg(windows)]
+        tokio::fs::set_permissions(&target, metadata.permissions())
             .await
             .map_err(|e| e.to_string())?;
         Ok(name)

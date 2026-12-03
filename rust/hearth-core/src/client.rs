@@ -281,10 +281,10 @@ pub async fn download(
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|e| e.to_string())?;
-    let tmp = dest_dir.join(format!(".{name}.{}.part", crate::crypto::random_hex(4)));
-    let mut f = tokio::fs::File::create(&tmp)
-        .await
-        .map_err(|e| e.to_string())?;
+    let (staged, tmp) = tempfile::NamedTempFile::new_in(dest_dir)
+        .map_err(|e| e.to_string())?
+        .into_parts();
+    let mut f = tokio::fs::File::from_std(staged);
     let mut got = 0u64;
     let mut body = r.bytes_stream();
     let result: Result<(), String> = async {
@@ -305,15 +305,11 @@ pub async fn download(
     }
     .await;
     drop(f);
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e);
+    result?;
+    if cancel.is_cancelled() {
+        return Err("Canceled".into());
     }
-    let dest = crate::paths::unique_name(dest_dir, &name);
-    tokio::fs::rename(&tmp, &dest)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(dest)
+    crate::paths::publish_download(tmp, dest_dir, &name).map_err(|e| e.to_string())
 }
 
 /// Sends a local file into a folder of a PC's share, calling `progress(bytes, total)`.
@@ -323,6 +319,7 @@ pub async fn upload(
     share: &str,
     dir: &str,
     file: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
     progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<String, String> {
     let name = crate::paths::safe_filename(
@@ -342,6 +339,9 @@ pub async fn upload(
     let mut last: Result<String, String> = Err("That PC is offline".into());
     let tok = token(h).ok_or("Join a hearth first")?;
     for (ip, port) in h.candidates(device_id) {
+        if cancel.is_cancelled() {
+            return Err("Canceled".into());
+        }
         // Each attempt reads the file afresh (and through the upload limit).
         let f = tokio::fs::File::open(file)
             .await
@@ -368,16 +368,20 @@ pub async fn upload(
                 .map_err(|e| e.to_string())?;
         let form = reqwest::multipart::Form::new().part("file", part);
         let url = format!("http://{ip}:{port}/peer/upload/{share}");
-        match h
+        let request = h
             .inner
             .http
             .post(&url)
             .query(&[("path", dir)])
             .header("x-hearth-auth", &tok)
             .multipart(form)
-            .send()
-            .await
-        {
+            .send();
+        let response = tokio::select! {
+            biased;
+            response = request => response,
+            () = cancel.cancelled() => return Err("Canceled".into()),
+        };
+        match response {
             Ok(r) if r.status().is_success() => {
                 let v: Value = r.json().await.unwrap_or_default();
                 return Ok(v

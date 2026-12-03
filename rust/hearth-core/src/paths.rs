@@ -475,10 +475,13 @@ pub fn folder_is_available_with(path: &str, facts: &dyn Fn(&str) -> DriveFacts) 
 
 /// A name that does not clash with what is in `dir`: `name (1).ext`, `name (2).ext`, …
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
+    file_candidates(dir, name)
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| dir.join(name))
+}
+
+fn file_candidates(dir: &Path, name: &str) -> impl Iterator<Item = PathBuf> {
     let first = dir.join(name);
-    if !first.exists() {
-        return first;
-    }
     let p = Path::new(name);
     let stem = p
         .file_stem()
@@ -488,10 +491,25 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
-        .find(|c| !c.exists())
-        .unwrap_or(first)
+    std::iter::once(first).chain((1..).map(move |n| dir.join(format!("{stem} ({n}){ext}"))))
+}
+
+/// Publishes a completed file without replacing another download or existing file.
+pub(crate) fn publish_download(
+    mut temporary: tempfile::TempPath,
+    dir: &Path,
+    name: &str,
+) -> std::io::Result<PathBuf> {
+    for path in file_candidates(dir, name) {
+        match temporary.persist_noclobber(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                temporary = error.path;
+            }
+            Err(error) => return Err(error.error),
+        }
+    }
+    Err(std::io::Error::other("No download filename was available"))
 }
 
 #[cfg(test)]
@@ -718,6 +736,30 @@ mod tests {
             &dir.path().join("none").to_string_lossy(),
             &fixed
         ));
+    }
+
+    #[test]
+    fn concurrent_downloads_keep_both_copies() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = tempfile::NamedTempFile::new_in(dir.path())?.into_temp_path();
+        let second = tempfile::NamedTempFile::new_in(dir.path())?.into_temp_path();
+        std::fs::write(&first, b"first")?;
+        std::fs::write(&second, b"second")?;
+        std::thread::scope(|scope| -> std::io::Result<()> {
+            let path = dir.path();
+            let a = scope.spawn(move || publish_download(first, path, "same.txt"));
+            let b = scope.spawn(move || publish_download(second, path, "same.txt"));
+            let a = a
+                .join()
+                .map_err(|_| std::io::Error::other("first download panicked"))??;
+            let b = b
+                .join()
+                .map_err(|_| std::io::Error::other("second download panicked"))??;
+            assert_ne!(a, b);
+            assert_eq!(std::fs::read(a)?, b"first");
+            assert_eq!(std::fs::read(b)?, b"second");
+            Ok(())
+        })
     }
 
     #[test]

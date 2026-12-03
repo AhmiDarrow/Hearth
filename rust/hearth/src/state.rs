@@ -8,8 +8,8 @@ use std::time::Duration;
 use hearth_core::client::{Entry, RemoteShare};
 use hearth_core::{Event, Hearth};
 use remedy_ui::reactive::{Signal, untrack};
-use remedy_ui::{App, Ui, Window};
 use remedy_ui::update::{Release, UpdateState};
+use remedy_ui::{App, Ui, Window};
 
 use crate::i18n::{tf, tr};
 
@@ -52,6 +52,8 @@ pub struct Home {
     /// Where the files view is, the shares of that PC, and what is in the folder.
     pub cursor: Signal<Option<Cursor>>,
     pub remote_shares: Signal<Vec<RemoteShare>>,
+    pc_selection: Cell<u64>,
+    share_request: Cell<u64>,
     pub listing: Signal<Listing>,
     back: RefCell<Vec<Cursor>>,
     forward: RefCell<Vec<Cursor>>,
@@ -107,6 +109,8 @@ impl Home {
             transfers: Signal::new(0),
             cursor: Signal::new(None),
             remote_shares: Signal::new(Vec::new()),
+            pc_selection: Cell::new(0),
+            share_request: Cell::new(0),
             listing: Signal::new(Listing::None),
             back: RefCell::new(Vec::new()),
             forward: RefCell::new(Vec::new()),
@@ -235,6 +239,8 @@ impl Home {
     }
 
     fn go(self: &Rc<Self>, to: Cursor) {
+        self.pc_selection
+            .set(self.pc_selection.get().wrapping_add(1));
         self.can_back.set(!self.back.borrow().is_empty());
         self.can_forward.set(!self.forward.borrow().is_empty());
         let device_changed = self
@@ -243,6 +249,9 @@ impl Home {
             .ok()
             .flatten()
             .is_none_or(|c| c.device != to.device);
+        if device_changed {
+            self.remote_shares.set(Vec::new());
+        }
         self.cursor.set(Some(to.clone()));
         self.listing.set(Listing::Loading);
         if device_changed {
@@ -312,14 +321,27 @@ impl Home {
     }
 
     fn refresh_shares(self: &Rc<Self>, device: &str) {
+        let request = self.share_request.get().wrapping_add(1);
+        self.share_request.set(request);
         let (core, h, d) = (self.core.clone(), self.clone(), device.to_owned());
+        let device = d.clone();
         self.run(async move { core.shares_of(&d).await }, move |r| {
-            h.remote_shares.set(r.unwrap_or_default())
+            if h.share_request.get() == request
+                && h.cursor
+                    .get_untracked()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.device == device)
+            {
+                h.remote_shares.set(r.unwrap_or_default());
+            }
         });
     }
 
     /// Opens a PC: its first share, or says it has none.
     pub fn open_pc(self: &Rc<Self>, device: &str, name: &str) {
+        let selection = self.pc_selection.get().wrapping_add(1);
+        self.pc_selection.set(selection);
         let (core, h, d, n) = (
             self.core.clone(),
             self.clone(),
@@ -330,15 +352,16 @@ impl Home {
         self.run(
             async move { core.shares_of(&d).await.map(|s| (d, s)) },
             move |r| match r {
+                _ if h.pc_selection.get() != selection => {}
                 Ok((d, shares)) => match shares.first() {
                     Some(s) => {
-                        h.remote_shares.set(shares.clone());
                         h.chat_tab.set(false);
                         h.open(Cursor {
                             device: d,
                             share: s.id.clone(),
                             path: String::new(),
                         });
+                        h.remote_shares.set(shares);
                     }
                     None if me => h.toast("Share a folder first"),
                     None => h.toast_f("{name} has not shared a folder yet", &[("name", n)]),

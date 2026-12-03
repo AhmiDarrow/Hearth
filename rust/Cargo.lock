@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "hearth"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "hearth-core",
  "image",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-core"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "axum",
  "base64",

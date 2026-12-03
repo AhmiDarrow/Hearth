@@ -27,15 +27,13 @@ socket2 = { version = "=0.6.5", features = ["all"] }
 percent-encoding = "=2.3.2"
 mime_guess = "=2.0.5"
 tokio-util = { version = "=0.7.15", features = ["io"] }
+tempfile = "=3.27.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_NetworkManagement_WNet", "Win32_Globalization"] }
-
-[dev-dependencies]
-tempfile = "=3.27.0"
 
 [lints]
 workspace = true
