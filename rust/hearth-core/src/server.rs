@@ -330,7 +330,6 @@ async fn download(
     let mime = mime_guess::from_path(&file)
         .first_or_octet_stream()
         .to_string();
-    let limited = h.inner.upload.rate() > 0;
     let h2 = h.clone();
     let stream = tokio_util::io::ReaderStream::with_capacity(f, CHUNK).then(move |chunk| {
         let h3 = h2.clone();
@@ -349,8 +348,9 @@ async fn download(
     if let Ok(v) = HeaderValue::from_str(&content_disposition(&name)) {
         hd.insert(header::CONTENT_DISPOSITION, v);
     }
-    // Unthrottled answers say how long they are (as 0.3.x's do); throttled ones are chunked.
-    if !limited && let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+    // The length is given under a speed limit too (0.3.x sent those chunked), so the other
+    // PC can show how far along it is and how long is left.
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
         hd.insert(header::CONTENT_LENGTH, v);
     }
     resp
