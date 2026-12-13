@@ -181,7 +181,10 @@ fn listings_and_uploads_follow_the_0_4_rules() {
 }
 
 fn status(h: &Hearth, id: &str) -> Option<hearth_core::transfers::Status> {
-    h.transfers().into_iter().find(|j| j.id == id).map(|j| j.status)
+    h.transfers()
+        .into_iter()
+        .find(|j| j.id == id)
+        .map(|j| j.status)
 }
 
 fn names_in(dir: &std::path::Path) -> Vec<String> {
@@ -216,16 +219,18 @@ fn canceled_transfers_stop_at_once_and_leave_nothing_behind() {
     b.set_limits(Some(128 * 1024), None);
     let ids = b.download(&a.device_id(), &share.id, &files);
     assert_eq!(ids.len(), 6);
-    let (Some(running), Some(queued)) = (ids.first(), ids.last()) else {
-        unreachable!("six downloads")
-    };
     wait("four downloads running", || {
         ids.iter()
             .filter(|id| status(&b, id) == Some(Status::Running))
             .count()
             == 4
     });
-    assert_eq!(status(&b, queued), Some(Status::Queued));
+    // Which ones got a slot first is up to the scheduler.
+    let with = |want: Status| ids.iter().find(|id| status(&b, id) == Some(want)).cloned();
+    let (Some(running), Some(queued)) = (with(Status::Running), with(Status::Queued)) else {
+        unreachable!("four running and two waiting")
+    };
+    let (running, queued) = (&running, &queued);
     assert!(b.cancel_transfer(queued));
     wait("the waiting download canceled", || {
         status(&b, queued) == Some(Status::Canceled)
@@ -241,7 +246,9 @@ fn canceled_transfers_stop_at_once_and_leave_nothing_behind() {
         ids.iter()
             .all(|id| status(&b, id) == Some(Status::Canceled))
     });
-    wait("no half-downloaded file left", || names_in(&inbox).is_empty());
+    wait("no half-downloaded file left", || {
+        names_in(&inbox).is_empty()
+    });
 
     // B sends a file to A's writable share slowly and cancels: A keeps no part of it.
     let outbox = dir.path().join("outbox");
@@ -255,11 +262,12 @@ fn canceled_transfers_stop_at_once_and_leave_nothing_behind() {
         unreachable!("an upload")
     };
     wait("the upload under way", || {
-        names_in(&shared).len() > before
-            && b.transfers().iter().any(|j| j.id == *up && j.bytes > 0)
+        names_in(&shared).len() > before && b.transfers().iter().any(|j| j.id == *up && j.bytes > 0)
     });
     assert!(b.cancel_transfer(up));
-    wait("the upload canceled", || status(&b, up) == Some(Status::Canceled));
+    wait("the upload canceled", || {
+        status(&b, up) == Some(Status::Canceled)
+    });
     wait("no partial upload left on A", || {
         names_in(&shared).len() == before
     });

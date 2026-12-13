@@ -6,12 +6,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use remedy_ui::core::{Insets, Vec2};
+use remedy_ui::i18n::{CalendarSymbols, Date, Time};
 use remedy_ui::layout::Length;
 use remedy_ui::reactive::{Effect, Memo, Signal, untrack};
 use remedy_ui::view::{Align, Justify};
-use remedy_ui::{El, Ui};
-use remedy_ui::i18n::{CalendarSymbols, Date, Time};
 use remedy_ui::widgets as w;
+use remedy_ui::{El, Ui};
 use serde_json::Value;
 
 use crate::i18n::{t, tf};
@@ -326,7 +326,10 @@ mod tests {
         let older = super::time_text(ts, 7200, 3, &gb);
         assert!(older.contains("1970") && older.contains("15:05"), "{older}");
         let older = super::time_text(ts, -14 * 3600, 0, &us);
-        assert!(older.contains("Dec 31, 1969") && older.contains("11:05"), "{older}");
+        assert!(
+            older.contains("Dec 31, 1969") && older.contains("11:05"),
+            "{older}"
+        );
     }
 
     #[test]

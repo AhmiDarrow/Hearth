@@ -739,6 +739,11 @@ fn shots() {
     };
     let _ = std::fs::create_dir_all(&dir);
     let mut d = Driver::new();
+    // The headless wall clock starts in 1970, which would date today's messages.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |t| i64::try_from(t.as_secs()).unwrap_or(0));
+    d.host.set_local_time(now, 0);
     let shoot = |d: &mut Driver, name: &str| {
         d.frames(4);
         let Some(w) = d.host.window(d.win()) else {

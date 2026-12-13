@@ -5,8 +5,8 @@
 use hearth_core::transfers::{Job, Status};
 use remedy_ui::reactive::{Signal, untrack};
 use remedy_ui::view::Align;
-use remedy_ui::{El, Ui};
 use remedy_ui::widgets::{self as w, Icon};
+use remedy_ui::{El, Ui};
 
 use crate::i18n::{t, tf, tr};
 use crate::state::H;
@@ -222,10 +222,17 @@ mod tests {
         jobs.extend((12..15).map(|i| (i, true)));
         let ids = |v: Vec<&(u32, bool)>| v.into_iter().map(|j| j.0).collect::<Vec<_>>();
         let all = ids(super::shown(&jobs, |j| j.1));
-        assert_eq!(all, (0..12).rev().collect::<Vec<_>>(), "no finished one pushes out a running one");
+        assert_eq!(
+            all,
+            (0..12).rev().collect::<Vec<_>>(),
+            "no finished one pushes out a running one"
+        );
         // Few running: the newest finished ones fill up to eight, newest first.
         let mut few: Vec<(u32, bool)> = (0..20).map(|i| (i, true)).collect();
         few.push((20, false));
-        assert_eq!(ids(super::shown(&few, |j| j.1)), [20, 19, 18, 17, 16, 15, 14, 13]);
+        assert_eq!(
+            ids(super::shown(&few, |j| j.1)),
+            [20, 19, 18, 17, 16, 15, 14, 13]
+        );
     }
 }
