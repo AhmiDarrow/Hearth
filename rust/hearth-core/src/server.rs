@@ -330,7 +330,6 @@ async fn download(
     let mime = mime_guess::from_path(&file)
         .first_or_octet_stream()
         .to_string();
-    let limited = h.inner.upload.rate() > 0;
     let h2 = h.clone();
     let stream = tokio_util::io::ReaderStream::with_capacity(f, CHUNK).then(move |chunk| {
         let h3 = h2.clone();
@@ -349,8 +348,9 @@ async fn download(
     if let Ok(v) = HeaderValue::from_str(&content_disposition(&name)) {
         hd.insert(header::CONTENT_DISPOSITION, v);
     }
-    // Unthrottled answers say how long they are (as 0.3.x's do); throttled ones are chunked.
-    if !limited && let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+    // The length is given under a speed limit too (0.3.x sent those chunked), so the other
+    // PC can show how far along it is and how long is left.
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
         hd.insert(header::CONTENT_LENGTH, v);
     }
     resp
@@ -412,8 +412,34 @@ async fn upload(
     }
 }
 
+/// A half-written upload, removed unless it was put in place: when the copy fails, and when
+/// the sender stops (it canceled, or it went away) and the request is dropped mid-copy.
+struct Partial(Option<PathBuf>);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else { return };
+        if std::fs::remove_file(&path).is_ok() || !path.exists() {
+            return;
+        }
+        // A write still in flight can hold the file open for a moment (Windows will not
+        // remove an open file): try again shortly, off the caller.
+        let _ = std::thread::Builder::new()
+            .name("hearth-partial".into())
+            .spawn(move || {
+                for _ in 0..50 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    if std::fs::remove_file(&path).is_ok() || !path.exists() {
+                        return;
+                    }
+                }
+            });
+    }
+}
+
 /// Streams an upload into `dir/name` through a temporary file, replacing what was there.
-/// `Err(Some(cap))` when it is larger than `cap`.
+/// `Err(Some(cap))` when it is larger than `cap`. Nothing is left behind when it fails or the
+/// sender stops part way.
 async fn save_upload(
     dir: &std::path::Path,
     name: &str,
@@ -421,6 +447,8 @@ async fn save_upload(
     cap: u64,
 ) -> Result<(), Option<u64>> {
     let tmp = dir.join(format!(".{name}.{}.part", crate::crypto::random_hex(4)));
+    // Declared before the file, so it is dropped (closed) first.
+    let mut partial = Partial(Some(tmp.clone()));
     let mut f = tokio::fs::File::create(&tmp).await.map_err(|_| None)?;
     let mut n = 0u64;
     let result = async {
@@ -435,16 +463,14 @@ async fn save_upload(
         Ok(())
     }
     .await;
-    drop(f);
-    match result {
-        Ok(()) => tokio::fs::rename(&tmp, dir.join(name))
-            .await
-            .map_err(|_| None),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            Err(e)
-        }
-    }
+    // Waits for a write still in flight, so the file is really closed.
+    drop(f.into_std().await);
+    result?;
+    tokio::fs::rename(&tmp, dir.join(name))
+        .await
+        .map_err(|_| None)?;
+    partial.0 = None;
+    Ok(())
 }
 
 /// A chat message from another PC, made safe as 0.3.x makes it (or refused).

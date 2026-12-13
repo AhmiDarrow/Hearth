@@ -31,7 +31,8 @@ TLS, no mDNS (zeroconf is listed but never imported). IPv4 only.
 - `GET /peer/download/{share}?path=` (required) → 200 file bytes, `Content-Disposition:
   attachment; filename="<ascii, " → '>"; filename*=UTF-8''<pct, safe="">`, Content-Type by
   extension else application/octet-stream. Content-Length when unthrottled; chunked when the
-  upload limit applies (4 MiB chunks, bucket per chunk). 404 `Not a file`, 403 `File is locked
+  upload limit applies (4 MiB chunks, bucket per chunk). Hearth 1.0.6 and later send
+  Content-Length under the limit too; clients take either. 404 `Not a file`, 403 `File is locked
   or unreadable`. Client never sends Range; requires 200; local name from the requested path.
 - `POST /peer/upload/{share}?path=<dir>` multipart, one part `file` (filename = safe name).
   Share must be readwrite (403 `Share is read-only`); dest dir created; existing file

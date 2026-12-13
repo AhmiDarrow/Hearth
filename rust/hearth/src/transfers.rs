@@ -1,17 +1,37 @@
-//! The transfers panel under the files: the last eight downloads and uploads, with progress,
-//! speed and time left, Show (in the file manager), Cancel, Remove and Clear.
+//! The transfers panel under the files: every transfer under way or waiting, and the last
+//! finished ones (eight in all when few are running), with progress, speed and time left,
+//! Show (in the file manager), Cancel, Remove and Clear.
 
 use hearth_core::transfers::{Job, Status};
 use remedy_ui::reactive::{Signal, untrack};
 use remedy_ui::view::Align;
-use remedy_ui::{El, Ui};
 use remedy_ui::widgets::{self as w, Icon};
+use remedy_ui::{El, Ui};
 
 use crate::i18n::{t, tf, tr};
 use crate::state::H;
 
-/// How many transfers the panel shows.
+/// How many transfers the panel shows, at least (more while more are under way).
 pub const SHOWN: usize = 8;
+
+/// The transfers the panel lists, newest first: every one still running or waiting (they
+/// can be canceled only from here), then the most recent finished ones, [`SHOWN`] in all
+/// when there is room.
+pub fn shown<T>(jobs: &[T], finished: impl Fn(&T) -> bool) -> Vec<&T> {
+    let active = jobs.iter().filter(|j| !finished(j)).count();
+    let mut room = SHOWN.saturating_sub(active);
+    jobs.iter()
+        .rev()
+        .filter(|j| {
+            if !finished(j) {
+                return true;
+            }
+            let keep = room > 0;
+            room = room.saturating_sub(1);
+            keep
+        })
+        .collect()
+}
 
 /// Time left as 0.3.x words it: "12s left", "3m 5s left", "1h 2m left".
 pub fn eta_text(secs: f64) -> String {
@@ -30,13 +50,15 @@ pub fn status_text(ui: &Ui, j: &Job) -> String {
     match j.status {
         Status::Queued => t(ui, "Waiting…"),
         Status::Running => {
-            let pct = if j.total > 0 {
-                (j.bytes as f64 / j.total as f64 * 100.0).floor() as u64
+            // Without a size (a 0.x PC under a speed limit does not say it): how much so far.
+            let done = if j.total > 0 {
+                let pct = (j.bytes as f64 / j.total as f64 * 100.0).floor() as u64;
+                format!("{}%", pct.min(100))
             } else {
-                0
+                crate::state::size_in(ui, j.bytes)
             };
             let mut parts = vec![
-                format!("{pct}%"),
+                done,
                 tf(
                     ui,
                     "{size}/s",
@@ -173,8 +195,7 @@ pub fn panel(h: &H, ui: &Ui) -> El {
         let jobs = h3.core.transfers();
         untrack(|| {
             list.clear();
-            let start = jobs.len().saturating_sub(SHOWN);
-            for j in jobs.iter().skip(start).rev() {
+            for j in shown(&jobs, |j| j.status.finished()) {
                 let _ = list.clone().child(row(&h3, &u3, j));
             }
             let _ = clear_btn
@@ -192,5 +213,26 @@ mod tests {
         assert_eq!(super::eta_text(9.4), "9s left");
         assert_eq!(super::eta_text(185.0), "3m 5s left");
         assert_eq!(super::eta_text(3725.0), "1h 2m left");
+    }
+
+    #[test]
+    fn transfers_under_way_always_show_and_finished_ones_fill_the_rest() {
+        // (id, finished), oldest first: twelve running downloads, then three finished.
+        let mut jobs: Vec<(u32, bool)> = (0..12).map(|i| (i, false)).collect();
+        jobs.extend((12..15).map(|i| (i, true)));
+        let ids = |v: Vec<&(u32, bool)>| v.into_iter().map(|j| j.0).collect::<Vec<_>>();
+        let all = ids(super::shown(&jobs, |j| j.1));
+        assert_eq!(
+            all,
+            (0..12).rev().collect::<Vec<_>>(),
+            "no finished one pushes out a running one"
+        );
+        // Few running: the newest finished ones fill up to eight, newest first.
+        let mut few: Vec<(u32, bool)> = (0..20).map(|i| (i, true)).collect();
+        few.push((20, false));
+        assert_eq!(
+            ids(super::shown(&few, |j| j.1)),
+            [20, 19, 18, 17, 16, 15, 14, 13]
+        );
     }
 }

@@ -1,5 +1,6 @@
-//! Transfers: downloads (four at a time) and uploads with progress, speed and time left;
-//! finished ones are remembered in `transfers.json` until cleared (files are never deleted).
+//! Transfers: downloads and uploads (four of each at a time) with progress, speed and time
+//! left; finished ones are remembered in `transfers.json` until cleared (files are never
+//! deleted). Canceling stops a transfer at once, also one still waiting for its turn.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -115,7 +116,10 @@ pub struct Transfers {
     jobs: Mutex<Vec<Job>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     file: PathBuf,
+    /// Downloads under way at once.
     gate: tokio::sync::Semaphore,
+    /// Uploads under way at once.
+    send_gate: tokio::sync::Semaphore,
 }
 
 impl Transfers {
@@ -139,6 +143,7 @@ impl Transfers {
             cancels: Mutex::new(HashMap::new()),
             file,
             gate: tokio::sync::Semaphore::new(4),
+            send_gate: tokio::sync::Semaphore::new(4),
         }
     }
 
@@ -276,6 +281,33 @@ impl Meter {
     }
 }
 
+/// What a stopped transfer says.
+pub(crate) const CANCELED: &str = "Canceled";
+
+/// `fut`'s result, or [`CANCELED`] as soon as `cancel` fires (`fut` is then dropped).
+pub(crate) async fn or_canceled<T>(
+    cancel: &CancellationToken,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(CANCELED.into()),
+        r = fut => r,
+    }
+}
+
+/// Waits for a free slot at `gate`; `None` when the transfer was canceled meanwhile.
+async fn turn<'a>(
+    gate: &'a tokio::sync::Semaphore,
+    cancel: &CancellationToken,
+) -> Option<tokio::sync::SemaphorePermit<'a>> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        permit = gate.acquire() => permit.ok(),
+    }
+}
+
 impl Hearth {
     /// Every transfer.
     pub fn transfers(&self) -> Vec<Job> {
@@ -322,7 +354,15 @@ impl Hearth {
             );
             self.spawn(
                 async move {
-                    let _slot = me.inner.transfers.gate.acquire().await;
+                    // A download canceled while it waits never asks the PC for anything.
+                    let Some(_slot) = turn(&me.inner.transfers.gate, &cancel).await else {
+                        me.inner.transfers.update(&id, |j| {
+                            j.status = Status::Canceled;
+                            j.message = CANCELED.into();
+                        });
+                        me.emit(Event::Transfers);
+                        return;
+                    };
                     me.inner
                         .transfers
                         .update(&id, |j| j.status = Status::Running);
@@ -361,9 +401,9 @@ impl Hearth {
                             j.dest = Some(dest);
                             j.eta = None;
                         }
-                        Err(e) if e == "Canceled" => {
+                        Err(e) if e == CANCELED => {
                             j.status = Status::Canceled;
-                            j.message = "Canceled".into();
+                            j.message = CANCELED.into();
                         }
                         Err(e) => {
                             j.status = Status::Error;
@@ -411,27 +451,33 @@ impl Hearth {
         let mut got = 0u64;
         let r: Result<(), String> = async {
             loop {
-                if cancel.is_cancelled() {
-                    return Err("Canceled".into());
-                }
-                let n = from.read(&mut buf).await.map_err(|e| e.to_string())?;
+                let n = or_canceled(cancel, async {
+                    from.read(&mut buf).await.map_err(|e| e.to_string())
+                })
+                .await?;
                 if n == 0 {
                     break;
                 }
                 to.write_all(buf.get(..n).unwrap_or_default())
                     .await
                     .map_err(|e| e.to_string())?;
-                self.inner.download.take(n as u64).await;
+                // Waiting for the speed limit stops on Cancel too.
+                or_canceled(cancel, async {
+                    self.inner.download.take(n as u64).await;
+                    Ok(())
+                })
+                .await?;
                 got += n as u64;
                 progress(got, total);
             }
             to.flush().await.map_err(|e| e.to_string())
         }
         .await;
-        drop(to);
+        // Closed for real (a write may still be in flight) before the temporary file goes.
+        drop(to.into_std().await);
         r?;
         if cancel.is_cancelled() {
-            return Err("Canceled".into());
+            return Err(CANCELED.into());
         }
         crate::paths::publish_download(tmp, dest_dir, &name).map_err(|e| e.to_string())
     }
@@ -461,6 +507,16 @@ impl Hearth {
             );
             self.spawn(
                 async move {
+                    // Four at a time, as downloads: a drop of hundreds of files does not open
+                    // hundreds of connections (or files) at once.
+                    let Some(_slot) = turn(&me.inner.transfers.send_gate, &cancel).await else {
+                        me.inner.transfers.update(&id, |j| {
+                            j.status = Status::Canceled;
+                            j.message = CANCELED.into();
+                        });
+                        me.emit(Event::Transfers);
+                        return;
+                    };
                     me.inner
                         .transfers
                         .update(&id, |j| j.status = Status::Running);
@@ -495,7 +551,7 @@ impl Hearth {
                             j.bytes = j.total.max(j.bytes);
                             j.message = "Sent".into();
                         }
-                        Err(e) if e == "Canceled" => {
+                        Err(e) if e == CANCELED => {
                             j.status = Status::Canceled;
                             j.message = e;
                         }
@@ -575,12 +631,15 @@ impl Hearth {
             .await;
             result.map_err(|e| e.to_string())
         };
-        tokio::select! {
+        let copied = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err("Canceled".into()),
-            result = copy => result?,
-        }
-        drop(dest);
+            () = cancel.cancelled() => Err(CANCELED.into()),
+            result = copy => result,
+        };
+        // Closed for real (a write may still be in flight), so a canceled copy's temporary
+        // file can be removed on Windows too.
+        drop(dest.into_std().await);
+        copied?;
         let target = target.join(&name);
         path.persist(&target).map_err(|e| e.error.to_string())?;
         // Persist clears the temporary file attributes on Windows.

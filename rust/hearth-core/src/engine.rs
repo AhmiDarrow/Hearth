@@ -149,6 +149,10 @@ impl Hearth {
         let http = reqwest::Client::builder()
             .no_proxy()
             .tcp_nodelay(true)
+            // An address that leads nowhere (another subnet, a PC that left) gives up within
+            // seconds, so the PC's next address is tried instead of waiting on the system's
+            // connect timeout, which can be minutes. Transfers have no overall timeout.
+            .connect_timeout(Duration::from_secs(4))
             .build()
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let limits = (
@@ -794,6 +798,24 @@ impl Hearth {
             self.save();
             self.emit(Event::Peers);
         }
+    }
+
+    /// The PCs heard from in the last [`ONLINE_FOR`] seconds (a PC that went away stays in the
+    /// online table, and is still greeted, but is not asked for chat).
+    pub(crate) fn online_ids(&self) -> Vec<String> {
+        let t = now();
+        self.inner
+            .online
+            .lock()
+            .map(|o| {
+                o.iter()
+                    .filter(|(_, p)| {
+                        t - p.get("last_seen").and_then(Value::as_f64).unwrap_or(0.0) < ONLINE_FOR
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Where to reach a PC: its address, then its other addresses (as `(host, port)`).

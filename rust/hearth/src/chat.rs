@@ -6,12 +6,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use remedy_ui::core::{Insets, Vec2};
+use remedy_ui::i18n::{CalendarSymbols, Date, Time};
 use remedy_ui::layout::Length;
 use remedy_ui::reactive::{Effect, Memo, Signal, untrack};
 use remedy_ui::view::{Align, Justify};
-use remedy_ui::{El, Ui};
-use remedy_ui::i18n::{CalendarSymbols, Time};
 use remedy_ui::widgets as w;
+use remedy_ui::{El, Ui};
 use serde_json::Value;
 
 use crate::i18n::{t, tf};
@@ -29,6 +29,8 @@ pub struct Message {
     pub from: String,
     pub mine: bool,
     pub private: bool,
+    /// The PC a private message is for (its device id; "" for everyone).
+    pub to: String,
     pub text: String,
     pub ts: f64,
 }
@@ -50,7 +52,8 @@ pub fn messages(raw: &[Value], me: &str) -> Vec<Message> {
                 id: s("id"),
                 from: s("from_name"),
                 mine: s("from_id") == me,
-                private: m.get("to").is_some_and(|t| !t.is_null()),
+                private: !hearth_core::server::is_public(m),
+                to: s("to"),
                 text,
                 ts: m.get("ts").and_then(Value::as_f64).unwrap_or(0.0),
             })
@@ -58,20 +61,44 @@ pub fn messages(raw: &[Value], me: &str) -> Vec<Message> {
         .collect()
 }
 
-/// A message's time on the local clock, as the locale writes it.
-pub fn time_text(ts: f64, utc_offset: i32, cal: &CalendarSymbols) -> String {
-    let local = (ts as i64 + i64::from(utc_offset)).rem_euclid(86_400);
-    let t = Time::new((local / 3600) as u8, ((local % 3600) / 60) as u8);
-    t.map(|t| cal.format_time(t)).unwrap_or_default()
+/// A message's time on the local clock, as the locale writes it: the time alone on `today`
+/// (days since 1970 on the local calendar), and with its date on any other day.
+pub fn time_text(ts: f64, utc_offset: i32, today: i64, cal: &CalendarSymbols) -> String {
+    let local = ts as i64 + i64::from(utc_offset);
+    let (day, secs) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let Some(t) = Time::new((secs / 3600) as u8, ((secs % 3600) / 60) as u8) else {
+        return String::new();
+    };
+    if day == today {
+        cal.format_time(t)
+    } else {
+        cal.date_time(Date::from_days_since_epoch(day), t)
+    }
 }
 
-fn bubble(ui: &Ui, m: &Message, cal: &CalendarSymbols) -> El {
-    let who = if m.private {
-        format!("{}{}", m.from, t(ui, " → private"))
-    } else {
-        m.from.clone()
-    };
-    let when = time_text(m.ts, ui.local_time().utc_offset, cal);
+/// Who a message is from, as its bubble says it: a private one says so, and one this PC sent
+/// privately names the PC it went to (`to_name`, when that PC is known).
+pub fn who_text(ui: &Ui, m: &Message, to_name: Option<&str>) -> String {
+    match (m.private, m.mine, to_name) {
+        (false, _, _) => m.from.clone(),
+        (true, true, Some(name)) => format!(
+            "{} → {}",
+            m.from,
+            tf(ui, "{name} (private)", &[("name", name.to_owned())])
+        ),
+        (true, _, _) => format!("{}{}", m.from, t(ui, " → private")),
+    }
+}
+
+fn bubble(ui: &Ui, m: &Message, cal: &CalendarSymbols, names: &[(String, String)]) -> El {
+    let to_name = names
+        .iter()
+        .find(|(id, _)| *id == m.to)
+        .map(|(_, n)| n.as_str());
+    let who = who_text(ui, m, to_name);
+    // The offset at that moment (across a daylight-saving change it differs from today's).
+    let offset = ui.local_time_at(m.ts as i64).utc_offset;
+    let when = time_text(m.ts, offset, ui.local_time().local_days(), cal);
     // `.bubble`: who, the words, when; at most 72% of the log and 560 wide.
     let b = ui
         .el("bubble")
@@ -128,6 +155,7 @@ pub fn chat(h: &H, ui: &Ui) -> El {
     let first = Rc::new(Cell::new(true));
     // Rebuilt only when the messages change: each build owns what it makes.
     let (core, c) = (h.core.clone(), h.chat);
+    let core_names = h.core.clone();
     let shown = Memo::new(move || {
         let _ = c.get();
         messages(&core.chat(), &core.device_id())
@@ -145,6 +173,12 @@ pub fn chat(h: &H, ui: &Ui) -> El {
                 _ => true,
             };
             let cal = CalendarSymbols::for_locale(&u2.locale());
+            // The PCs' names, for the private messages this PC sent.
+            let names: Vec<(String, String)> = core_names
+                .members()
+                .into_iter()
+                .map(|m| (m.device_id, m.name))
+                .collect();
             let l = sc.child_elements().into_iter().next();
             if let Some(l) = l {
                 l.clear();
@@ -156,7 +190,7 @@ pub fn chat(h: &H, ui: &Ui) -> El {
                     ));
                 }
                 for m in &msgs {
-                    let _ = l.clone().child(bubble(&u2, m, &cal));
+                    let _ = l.clone().child(bubble(&u2, m, &cal, &names));
                 }
             }
             if first.replace(false) || at_bottom {
@@ -278,15 +312,47 @@ mod tests {
     fn times_are_local_and_in_the_locale_s_style() {
         let us = remedy_ui::i18n::CalendarSymbols::for_locale("en-US");
         let gb = remedy_ui::i18n::CalendarSymbols::for_locale("en-GB");
-        // 13:05 UTC, two hours east.
+        // 13:05 UTC on 1 January 1970 (day 0), two hours east.
         let ts = 13.0 * 3600.0 + 5.0 * 60.0;
-        assert_eq!(super::time_text(ts, 7200, &gb), "15:05");
+        assert_eq!(super::time_text(ts, 7200, 0, &gb), "15:05");
         // CLDR puts a narrow no-break space before the day period.
-        assert_eq!(super::time_text(ts, 7200, &us), "3:05\u{202f}PM");
+        assert_eq!(super::time_text(ts, 7200, 0, &us), "3:05\u{202f}PM");
         assert_eq!(
-            super::time_text(ts, -14 * 3600, &gb),
+            super::time_text(ts, -14 * 3600, -1, &gb),
             "23:05",
-            "the day before"
+            "the day before, which is today there"
         );
+        // A message from another day says which day.
+        let older = super::time_text(ts, 7200, 3, &gb);
+        assert!(older.contains("1970") && older.contains("15:05"), "{older}");
+        let older = super::time_text(ts, -14 * 3600, 0, &us);
+        assert!(
+            older.contains("Dec 31, 1969") && older.contains("11:05"),
+            "{older}"
+        );
+    }
+
+    #[test]
+    fn private_messages_this_pc_sent_name_the_pc_they_went_to() {
+        let theme = crate::shell::theme_for("forest", None, false);
+        let ui = remedy_ui::Ui::new(
+            theme.clone(),
+            crate::look::sheet(&theme),
+            remedy_ui::text::FontCollection::new(),
+        );
+        ui.set_locale("en-US".to_owned());
+        let raw = [
+            json!({"id": "a", "from_id": "me", "from_name": "Kitchen", "to": "den", "text": "psst", "ts": 0}),
+            json!({"id": "b", "from_id": "den", "from_name": "Den", "to": "me", "text": "ok", "ts": 0}),
+            json!({"id": "c", "from_id": "den", "from_name": "Den", "to": "", "text": "all", "ts": 0}),
+        ];
+        let v = super::messages(&raw, "me");
+        let who: Vec<String> = v
+            .iter()
+            .map(|m| super::who_text(&ui, m, (m.to == "den").then_some("Den")))
+            .collect();
+        assert_eq!(who, ["Kitchen → Den (private)", "Den → private", "Den"]);
+        // An empty `to` is for everyone, as the engine reads it.
+        assert!(v.last().is_some_and(|m| !m.private));
     }
 }
