@@ -1,5 +1,5 @@
-//! Two engines in one process: joining a nearby group checks the password with the PC that
-//! offered it before anything is saved.
+//! Engines in one process: joining a nearby group checks the password with the PC that
+//! offered it before anything is saved; chat, listings, and transfers between them.
 
 use hearth_core::{Hearth, Offer};
 
@@ -178,4 +178,90 @@ fn listings_and_uploads_follow_the_0_4_rules() {
             "{name:?}"
         );
     }
+}
+
+fn status(h: &Hearth, id: &str) -> Option<hearth_core::transfers::Status> {
+    h.transfers().into_iter().find(|j| j.id == id).map(|j| j.status)
+}
+
+fn names_in(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn canceled_transfers_stop_at_once_and_leave_nothing_behind() {
+    use hearth_core::transfers::Status;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+    let [a, b, _c] = house(dir.path());
+    let shared = dir.path().join("shared");
+    let _ = std::fs::create_dir_all(&shared);
+    let big = vec![7u8; 6 * 1024 * 1024];
+    let files: Vec<String> = (0..6).map(|i| format!("big{i}.bin")).collect();
+    for f in &files {
+        let _ = std::fs::write(shared.join(f), &big);
+    }
+    let share = a
+        .add_share(&shared, "Shared", true)
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    // B downloads slowly into a folder of its own: four run, two wait their turn.
+    let inbox = dir.path().join("inbox");
+    let _ = std::fs::create_dir_all(&inbox);
+    assert!(b.set_download_folder(&inbox.to_string_lossy()).is_ok());
+    b.set_limits(Some(128 * 1024), None);
+    let ids = b.download(&a.device_id(), &share.id, &files);
+    assert_eq!(ids.len(), 6);
+    let (Some(running), Some(queued)) = (ids.first(), ids.last()) else {
+        unreachable!("six downloads")
+    };
+    wait("four downloads running", || {
+        ids.iter()
+            .filter(|id| status(&b, id) == Some(Status::Running))
+            .count()
+            == 4
+    });
+    assert_eq!(status(&b, queued), Some(Status::Queued));
+    assert!(b.cancel_transfer(queued));
+    wait("the waiting download canceled", || {
+        status(&b, queued) == Some(Status::Canceled)
+    });
+    assert!(b.cancel_transfer(running));
+    wait("the running download canceled", || {
+        status(&b, running) == Some(Status::Canceled)
+    });
+    for id in &ids {
+        let _ = b.cancel_transfer(id);
+    }
+    wait("every download canceled", || {
+        ids.iter()
+            .all(|id| status(&b, id) == Some(Status::Canceled))
+    });
+    wait("no half-downloaded file left", || names_in(&inbox).is_empty());
+
+    // B sends a file to A's writable share slowly and cancels: A keeps no part of it.
+    let outbox = dir.path().join("outbox");
+    let _ = std::fs::create_dir_all(&outbox);
+    let sent = outbox.join("letter.bin");
+    let _ = std::fs::write(&sent, &big);
+    b.set_limits(Some(0), Some(256 * 1024));
+    let before = names_in(&shared).len();
+    let up = b.upload(&a.device_id(), &share.id, "", std::slice::from_ref(&sent));
+    let Some(up) = up.first() else {
+        unreachable!("an upload")
+    };
+    wait("the upload under way", || {
+        names_in(&shared).len() > before
+            && b.transfers().iter().any(|j| j.id == *up && j.bytes > 0)
+    });
+    assert!(b.cancel_transfer(up));
+    wait("the upload canceled", || status(&b, up) == Some(Status::Canceled));
+    wait("no partial upload left on A", || {
+        names_in(&shared).len() == before
+    });
+    assert!(!shared.join("letter.bin").exists());
 }

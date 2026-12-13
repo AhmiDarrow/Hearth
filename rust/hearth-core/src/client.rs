@@ -256,7 +256,8 @@ pub fn entries(v: &Value) -> Vec<Entry> {
 }
 
 /// Downloads `path` from a PC's share into `dest_dir`, calling `progress(bytes, total)`; the
-/// file appears under its final name only once complete. Returns where it went.
+/// file appears under its final name only once complete. Returns where it went. `cancel`
+/// stops it at once, also while the PC is slow to answer or the speed limit holds it.
 pub async fn download(
     h: &Hearth,
     device_id: &str,
@@ -266,12 +267,16 @@ pub async fn download(
     cancel: &tokio_util::sync::CancellationToken,
     progress: impl Fn(u64, u64),
 ) -> Result<PathBuf, String> {
-    let r = ask(h, device_id, |base| {
-        h.inner
-            .http
-            .get(format!("{base}/peer/download/{share}"))
-            .query(&[("path", path)])
-    })
+    use crate::transfers::{CANCELED, or_canceled};
+    let r = or_canceled(
+        cancel,
+        ask(h, device_id, |base| {
+            h.inner
+                .http
+                .get(format!("{base}/peer/download/{share}"))
+                .query(&[("path", path)])
+        }),
+    )
     .await?;
     if r.status() != reqwest::StatusCode::OK {
         return Err(detail(r).await);
@@ -288,26 +293,28 @@ pub async fn download(
     let mut got = 0u64;
     let mut body = r.bytes_stream();
     let result: Result<(), String> = async {
-        while let Some(chunk) = body.next().await {
-            if cancel.is_cancelled() {
-                return Err("Canceled".into());
-            }
+        while let Some(chunk) = or_canceled(cancel, async { Ok(body.next().await) }).await? {
             let chunk = chunk.map_err(|_| "The other PC stopped sending".to_owned())?;
             got += chunk.len() as u64;
             if got > h.inner.max_upload {
                 return Err("That file is larger than Hearth accepts".into());
             }
             f.write_all(&chunk).await.map_err(|e| e.to_string())?;
-            h.inner.download.take(chunk.len() as u64).await;
+            or_canceled(cancel, async {
+                h.inner.download.take(chunk.len() as u64).await;
+                Ok(())
+            })
+            .await?;
             progress(got, total);
         }
         f.flush().await.map_err(|e| e.to_string())
     }
     .await;
-    drop(f);
+    // Closed for real (a write may still be in flight) before the temporary file goes.
+    drop(f.into_std().await);
     result?;
     if cancel.is_cancelled() {
-        return Err("Canceled".into());
+        return Err(CANCELED.into());
     }
     crate::paths::publish_download(tmp, dest_dir, &name).map_err(|e| e.to_string())
 }
@@ -340,7 +347,7 @@ pub async fn upload(
     let tok = token(h).ok_or("Join a hearth first")?;
     for (ip, port) in h.candidates(device_id) {
         if cancel.is_cancelled() {
-            return Err("Canceled".into());
+            return Err(crate::transfers::CANCELED.into());
         }
         // Each attempt reads the file afresh (and through the upload limit).
         let f = tokio::fs::File::open(file)
@@ -379,7 +386,7 @@ pub async fn upload(
         let response = tokio::select! {
             biased;
             response = request => response,
-            () = cancel.cancelled() => return Err("Canceled".into()),
+            () = cancel.cancelled() => return Err(crate::transfers::CANCELED.into()),
         };
         match response {
             Ok(r) if r.status().is_success() => {
@@ -406,16 +413,10 @@ pub async fn push_chat(h: &Hearth, msg: &Value) {
         .and_then(Value::as_str)
         .filter(|t| !t.is_empty());
     let ids: Vec<String> = h
-        .inner
-        .online
-        .lock()
-        .map(|o| {
-            o.keys()
-                .filter(|k| to.is_none_or(|t| t == k.as_str()))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+        .online_ids()
+        .into_iter()
+        .filter(|k| to.is_none_or(|t| t == k.as_str()))
+        .collect();
     let sends = ids.into_iter().map(|id| {
         let (h, m) = (h.clone(), msg.clone());
         async move {
@@ -432,40 +433,40 @@ pub async fn push_chat(h: &Hearth, msg: &Value) {
     futures_util::future::join_all(sends).await;
 }
 
-/// Fetches recent chat from every online PC and keeps what is new.
+/// Fetches recent chat from every online PC, all at once (a PC that is slow to answer holds
+/// up nobody else's messages), and keeps what is new.
 pub async fn pull_chat(h: &Hearth) {
-    let ids: Vec<String> = h
-        .inner
-        .online
-        .lock()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
+    let pulls = h.online_ids().into_iter().map(|id| {
+        let h = h.clone();
+        async move {
+            let Ok(r) = ask(&h, &id, |base| {
+                h.inner
+                    .http
+                    .get(format!("{base}/peer/chat"))
+                    .timeout(Duration::from_secs(5))
+            })
+            .await
+            else {
+                return Vec::new();
+            };
+            let Ok(v) = r.json::<Value>().await else {
+                return Vec::new();
+            };
+            v.get("chat")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                // Messages are checked the same way pushed ones are; private ones never come
+                // by this route (a peer that sends one anyway is ignored).
+                .filter_map(|m| crate::server::normalize_chat(m).filter(crate::server::is_public))
+                .collect::<Vec<Value>>()
+        }
+    });
     let mut added = false;
-    for id in ids {
-        let Ok(r) = ask(h, &id, |base| {
-            h.inner
-                .http
-                .get(format!("{base}/peer/chat"))
-                .timeout(Duration::from_secs(5))
-        })
-        .await
-        else {
-            continue;
-        };
-        let Ok(v) = r.json::<Value>().await else {
-            continue;
-        };
-        for m in v
-            .get("chat")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            // Messages are checked the same way pushed ones are; private ones never come by
-            // this route (a peer that sends one anyway is ignored).
-            if let Some(m) = crate::server::normalize_chat(m).filter(crate::server::is_public) {
-                added |= h.store().append_chat(m);
-            }
+    for messages in futures_util::future::join_all(pulls).await {
+        let mut store = h.store();
+        for m in messages {
+            added |= store.append_chat(m);
         }
     }
     if added {
